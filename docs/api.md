@@ -1,25 +1,30 @@
 # API notes
 
-All monetary values are integer paise (₹1 = 100 paise). Money movement requests require an `Idempotency-Key` header and a `user_id` query parameter.
+All amounts are integer paise (₹1 = 100 paise). Money movement requests require an `Idempotency-Key` header. User-scoped routes accept `user_id` as a query parameter. Authentication is not implemented; this is an educational local demo.
 
 ## User and wallet
-- `POST /users`
-- `POST /users/{user_id}/wallets`
-- `GET /users/{user_id}/wallets/{wallet_id}/balance`
-- `GET /users/{user_id}/wallets/{wallet_id}/statement`
+- `POST /users` — 201
+- `POST /users/{user_id}/wallets` — 201
+- `GET /wallets/{wallet_id}/balance?user_id={id}` — 200
+- `GET /wallets/{wallet_id}/statement?user_id={id}&limit=50&offset=0` — 200, newest first
+- Previous user-prefixed balance and statement paths remain available.
 
 ## Money movement
-- `POST /wallets/{wallet_id}/topups?user_id={id}`
-- `POST /wallets/{wallet_id}/withdrawals?user_id={id}`
-- `POST /wallets/{wallet_id}/transfers?user_id={id}`
+- `POST /transfers/topup?wallet_id={id}&user_id={id}` — 201
+- `POST /transfers?user_id={id}` — 201 completed, 202 held. JSON body includes `source_wallet_id`, `destination_wallet_id`, `amount_paise`, and optional `note`.
+- `POST /transfers/withdraw?wallet_id={id}&user_id={id}` — 201
+- `GET /transfers/{transfer_id}` — 200 with transfer, ledger entries and status history
+- `POST /transfers/{transfer_id}/reverse` — 201; creates a compensating reversal transfer
+- Previous wallet-scoped top-up, withdrawal and peer-transfer paths remain available.
 
 ## Administration
 - `POST /admin/system-accounts`
-- `GET /admin/risk-rules`
-- `POST /admin/risk-rules`
-- `POST /admin/transfers/{id}/release`
-- `POST /admin/transfers/{id}/reverse`
-- `POST /admin/reconciliation/run`
+- `GET /admin/risk/queue` — 200, held and flagged transfers
+- `POST /admin/risk/{transfer_id}/decision` — 200; JSON decision is `release`, `approve` or `reject`
+- `GET /admin/risk-rules` and `POST /admin/risk-rules`
+- `POST /admin/reconciliation/run` — 202
+- `GET /admin/reconciliation/runs/{run_id}` — 200 with reconciliation issues
+- Previous `/admin/transfers/{id}/release` and `/admin/transfers/{id}/reverse` paths remain available.
 
 ## Statement Q&A
-- `POST /users/{user_id}/statement/ask` supports largest, count, sent and received intent with current-month, today, yesterday, last-month or explicit ISO date ranges. It uses a deterministic parser, not a hosted LLM.
+- `POST /users/{user_id}/statement/ask` — 200; deterministic allow-listed parser, not a hosted LLM.
