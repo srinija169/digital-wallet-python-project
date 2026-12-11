@@ -32,12 +32,15 @@ def main():
             """)
             conn.execute("""
                 CREATE TEMP TABLE seed_transfers ON COMMIT DROP AS
-                INSERT INTO transfers(transfer_type,status,amount_paise,source_account_id,destination_account_id,note)
-                SELECT 'topup','completed', (1000 + (g % 99000))::bigint, %s,
-                       w.id, 'Seeded demo top-up'
-                FROM generate_series(1,100000) AS g
-                JOIN seed_wallets w ON w.rn=((g-1) % 2000)+1
-                RETURNING id,source_account_id,destination_account_id,amount_paise
+                WITH inserted AS (
+                    INSERT INTO transfers(transfer_type,status,amount_paise,source_account_id,destination_account_id,note)
+                    SELECT 'topup','completed', (1000 + (g % 99000))::bigint, %s,
+                           w.id, 'Seeded demo top-up'
+                    FROM generate_series(1,100000) AS g
+                    JOIN seed_wallets w ON w.rn=((g-1) % 2000)+1
+                    RETURNING id,source_account_id,destination_account_id,amount_paise
+                )
+                SELECT * FROM inserted
             """, (cash_id,))
             conn.execute("""
                 INSERT INTO ledger_entries(transfer_id,account_id,direction,amount_paise)
