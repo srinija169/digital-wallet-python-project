@@ -157,6 +157,7 @@ def release_transfer(transfer_id: int):
             c.execute("UPDATE accounts SET balance_paise=balance_paise-%s WHERE id=%s",(row[1],row[2]))
             c.execute("UPDATE accounts SET balance_paise=balance_paise+%s WHERE id=%s",(row[1],row[3]))
             c.execute("UPDATE transfers SET status='completed' WHERE id=%s",(transfer_id,))
+            c.execute("UPDATE risk_flags SET label='likely_ok', explanation='Released after admin review' WHERE transfer_id=%s",(transfer_id,))
             c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,'held','completed','admin')",(transfer_id,))
         return {"transfer_id":transfer_id,"status":"completed"}
 
@@ -358,7 +359,7 @@ def risk_queue(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=
                     t.destination_account_id,t.created_at,
                     COALESCE(string_agg(DISTINCT rf.rule_name, ', '), '') AS rules
                     FROM transfers t LEFT JOIN risk_flags rf ON rf.transfer_id=t.id
-                    WHERE t.status='held' OR rf.id IS NOT NULL
+                    WHERE t.status='held' OR rf.label='review'
                     GROUP BY t.id ORDER BY t.created_at DESC,t.id DESC
                     LIMIT %s OFFSET %s""", (limit,offset)).fetchall()
         return {"items":[{"transfer_id":r[0],"status":r[1],"amount_paise":r[2],
