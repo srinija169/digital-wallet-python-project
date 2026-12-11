@@ -26,6 +26,23 @@ CHECKS = [
    SELECT t.id, 1, COUNT(l.id) FROM transfers t LEFT JOIN ledger_entries l ON l.transfer_id=t.id
    WHERE t.status='completed' GROUP BY t.id HAVING COUNT(l.id)=0
  """),
+ ("ledger_entry_integrity", """
+   SELECT t.id, 2, COUNT(l.id)
+   FROM transfers t LEFT JOIN ledger_entries l ON l.transfer_id=t.id
+   WHERE t.status IN ('completed','reversed')
+   GROUP BY t.id,t.amount_paise,t.source_account_id,t.destination_account_id
+   HAVING COUNT(l.id) <> 2
+      OR COUNT(*) FILTER (WHERE l.direction='debit' AND l.account_id=t.source_account_id
+                           AND l.amount_paise=t.amount_paise) <> 1
+      OR COUNT(*) FILTER (WHERE l.direction='credit' AND l.account_id=t.destination_account_id
+                           AND l.amount_paise=t.amount_paise) <> 1
+ """),
+ ("noncompleted_transfer_has_ledger", """
+   SELECT t.id, 0, COUNT(l.id)
+   FROM transfers t JOIN ledger_entries l ON l.transfer_id=t.id
+   WHERE t.status IN ('held','rejected')
+   GROUP BY t.id HAVING COUNT(l.id) > 0
+ """),
 ]
 
 def run_reconciliation(conn):
