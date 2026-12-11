@@ -18,7 +18,7 @@ class StatementParser:
             kind = "largest"
         elif any(phrase in q for phrase in ("how many", "number of", "count")):
             kind = "count"
-        elif any(phrase in q for phrase in ("received", "got from", "credited")):
+        elif any(phrase in q for phrase in ("received", "receive", "got from", "credited")):
             kind = "received"
         else:
             kind = "sent"
