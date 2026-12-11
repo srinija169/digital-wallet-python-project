@@ -1,8 +1,7 @@
 """Deterministic, safe statement-intent parser.
 
-This module intentionally does not execute SQL or call an external model. It converts
-natural-language questions into a small allow-listed intent object consumed by parameterized
-queries in main.py. Extend with a hosted LLM only behind the same validated schema.
+This module converts natural-language questions into a small allow-listed intent object.
+It never generates SQL or connects to the database.
 """
 import re
 from datetime import date, timedelta
@@ -30,12 +29,10 @@ class StatementParser:
         elif "today" in q:
             start = end = today
         elif "last month" in q:
-            first_this_month = today.replace(day=1)
-            end = first_this_month - timedelta(days=1)
+            end = today.replace(day=1) - timedelta(days=1)
             start = end.replace(day=1)
         else:
-            # Explicit YYYY-MM-DD dates: "from 2026-01-01 to 2026-01-31".
-            dates = re.findall(r"\\b(\\d{4}-\\d{2}-\\d{2})\\b", q)
+            dates = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", q)
             if len(dates) >= 2:
                 start, end = date.fromisoformat(dates[0]), date.fromisoformat(dates[1])
             elif len(dates) == 1:
