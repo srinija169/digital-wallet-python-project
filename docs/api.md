@@ -5,14 +5,14 @@ All amounts are integer paise (₹1 = 100 paise). Money movement requests requir
 ## User and wallet
 - `POST /users` — 201
 - `POST /users/{user_id}/wallets` — 201
-- `GET /wallets/{wallet_id}/balance?user_id={id}` — 200
-- `GET /wallets/{wallet_id}/statement?user_id={id}&limit=50&offset=0` — 200, newest first
+- `GET /wallets/{wallet_id}/balance` — 200
+- `GET /wallets/{wallet_id}/statement` — 200, newest first; supports optional `limit` and `offset` pagination
 - Previous user-prefixed balance and statement paths remain available.
 
 ## Money movement
-- `POST /transfers/topup?wallet_id={id}&user_id={id}` — 201
+- `POST /transfers/topup` — 201; body includes `wallet_id` and `amount_paise` (optional query parameters are also accepted)
 - `POST /transfers?user_id={id}` — 201 completed, 202 held. JSON body includes `source_wallet_id`, `destination_wallet_id`, `amount_paise`, and optional `note`.
-- `POST /transfers/withdraw?wallet_id={id}&user_id={id}` — 201
+- `POST /transfers/withdraw` — 201; body includes `wallet_id` and `amount_paise` (optional query parameters are also accepted)
 - `GET /transfers/{transfer_id}` — 200 with transfer, ledger entries and status history
 - `POST /transfers/{transfer_id}/reverse` — 201; creates a compensating reversal transfer
 - Previous wallet-scoped top-up, withdrawal and peer-transfer paths remain available.
