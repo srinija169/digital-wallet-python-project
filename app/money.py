@@ -43,10 +43,17 @@ def lock_accounts(conn, ids):
     return {r[0]: {"user_id":r[1],"type":r[2],"balance":r[3]} for r in rows}
 
 def fraud_decision(conn, amount: int):
-    rules = conn.execute("SELECT rule_name,threshold_paise,action FROM risk_rules WHERE enabled=true").fetchall()
-    for name, threshold, action in rules:
-        if amount >= threshold:
-            return name, action
+    rules = conn.execute("""
+        SELECT rule_name,threshold_paise,action
+        FROM risk_rules WHERE enabled=true AND threshold_paise <= %s
+        ORDER BY CASE action WHEN 'REJECT' THEN 3 WHEN 'HOLD' THEN 2 ELSE 1 END DESC,
+                 threshold_paise DESC, rule_name ASC
+    """, (amount,)).fetchall()
+    # When multiple rules match, choose the most restrictive action. Explicit
+    # ordering makes the decision stable across database query plans.
+    if rules:
+        name, _threshold, action = rules[0]
+        return name, action
     return None, None
 
 def post_transfer(conn, transfer_type, amount, source_id, dest_id, note=None, counterparty=None):
