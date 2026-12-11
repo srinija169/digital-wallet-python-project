@@ -80,7 +80,9 @@ def _money_endpoint(user_id, wallet_id, payload, key, transfer_type, other_id, i
             if not destination:
                 raise HTTPException(404, detail={"code":"DESTINATION_WALLET_NOT_FOUND","message":"Destination wallet not found"})
         with c.transaction():
-            state, idem_id, replay = require_idempotency(c,user_id,key,payload.model_dump())
+            request_fingerprint = {**payload.model_dump(), "_operation": transfer_type,
+                                   "_wallet_id": wallet_id, "_other_account_id": other_id}
+            state, idem_id, replay = require_idempotency(c,user_id,key,request_fingerprint)
             if state == "replay":
                 return JSONResponse(status_code=replay[0],content=replay[1])
             source, dest = (other_id,wallet_id) if is_topup else (wallet_id,other_id)
