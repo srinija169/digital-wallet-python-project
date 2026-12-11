@@ -410,6 +410,7 @@ def risk_decision(transfer_id: int, payload: RiskDecision):
                     raise HTTPException(409, detail={"code":"TRANSFER_NOT_REJECTABLE",
                         "message":"Only held transfers can be rejected; reverse completed transfers"})
                 c.execute("UPDATE transfers SET status='rejected' WHERE id=%s", (transfer_id,))
+                c.execute("UPDATE risk_flags SET label='likely_fraud', explanation=COALESCE(%s, 'Rejected by admin review') WHERE transfer_id=%s", (payload.reason, transfer_id))
                 c.execute("""INSERT INTO transfer_status_audit
                     (transfer_id,old_status,new_status,changed_by)
                     VALUES (%s,'held','rejected','admin')""", (transfer_id,))
