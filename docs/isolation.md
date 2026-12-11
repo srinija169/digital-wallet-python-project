@@ -1,28 +1,9 @@
-# Isolation lab (run in two psql terminals)
+# Transaction isolation and concurrency notes
 
-Create a test account and set balance to 10000 paise. In session A:
-```sql
-BEGIN;
-SELECT balance_paise FROM accounts WHERE id = 1;
-```
-In session B:
-```sql
-UPDATE accounts SET balance_paise = balance_paise - 100 WHERE id = 1;
-COMMIT;
-```
-Back in A under READ COMMITTED:
-```sql
-SELECT balance_paise FROM accounts WHERE id = 1;
-COMMIT;
-```
-The second SELECT can see B's committed value because READ COMMITTED takes a fresh snapshot per statement.
+The money movement path uses PostgreSQL transactions and locks all participating account rows in ascending account ID order with `SELECT ... FOR UPDATE`. This reduces deadlock risk when two transfers touch the same accounts in opposite directions. The balance check is performed after locks are acquired, then transfer, ledger entries, account balance updates, audit record and idempotency response are committed together.
 
-Repeat after:
-```sql
-BEGIN ISOLATION LEVEL REPEATABLE READ;
-```
-Session A continues to see its transaction snapshot.
+The application uses PostgreSQL's default READ COMMITTED isolation for money movements. Reconciliation switches its transaction to REPEATABLE READ and uses a row-level job lock to prevent overlapping runs.
 
-For SERIALIZABLE, have both sessions read a shared invariant and then update different rows based on it. PostgreSQL may abort one with SQLSTATE `40001` (serialization_failure); callers must retry the whole transaction.
+## Important limitation
 
-The transfer service uses READ COMMITTED plus explicit row locks. The locks serialize competing updates to the same wallet; SERIALIZABLE adds predicate-conflict detection and can increase abort/retry rates.
+The repository includes the locking strategy but does not include recorded benchmark output for 100 concurrent transfers repeated 20 times. Run that acceptance experiment against PostgreSQL before claiming a measured throughput or zero-deadlock result. SQLite is not an equivalent substitute for PostgreSQL row-lock behavior.

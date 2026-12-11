@@ -2,7 +2,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from .db import pool
-from .schemas import UserCreate, WalletCreate, MoneyRequest, PeerTransferRequest, SystemAccountCreate, StatementQuestion
+from .schemas import UserCreate, WalletCreate, MoneyRequest, PeerTransferRequest, SystemAccountCreate, StatementQuestion, RiskRuleCreate
 from .money import require_idempotency, save_idempotent_response, post_transfer
 from .reconciliation import run_reconciliation
 from .llm import StatementParser
@@ -62,6 +62,23 @@ def statement(user_id: int, wallet_id: int, limit: int=Query(50,ge=1,le=200), of
 
 def _money_endpoint(user_id, wallet_id, payload, key, transfer_type, other_id, is_topup=False):
     with pool.connection() as c:
+        # Never trust the user_id query parameter by itself: verify ownership before
+        # accepting a debit or credit against a wallet.
+        wallet = c.execute(
+            "SELECT id FROM accounts WHERE id=%s AND user_id=%s AND account_type='wallet'",
+            (wallet_id, user_id),
+        ).fetchone()
+        if not wallet:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        if not is_topup and transfer_type == "peer":
+            if other_id == wallet_id:
+                raise HTTPException(422, detail={"code":"SELF_TRANSFER","message":"A wallet cannot transfer to itself"})
+            destination = c.execute(
+                "SELECT id FROM accounts WHERE id=%s AND account_type='wallet'",
+                (other_id,),
+            ).fetchone()
+            if not destination:
+                raise HTTPException(404, detail={"code":"DESTINATION_WALLET_NOT_FOUND","message":"Destination wallet not found"})
         with c.transaction():
             state, idem_id, replay = require_idempotency(c,user_id,key,payload.model_dump())
             if state == "replay":
@@ -145,3 +162,59 @@ def reconcile():
         if "lock_not_available" in str(e):
             raise HTTPException(409,detail={"code":"JOB_ALREADY_RUNNING","message":"Reconciliation already running"})
         raise
+
+
+@app.post("/admin/risk-rules")
+def upsert_risk_rule(payload: RiskRuleCreate):
+    """Create/update a deterministic fraud rule; thresholds are integer paise."""
+    with pool.connection() as c:
+        c.execute("""INSERT INTO risk_rules(rule_name,enabled,threshold_paise,action)
+                     VALUES (%s,%s,%s,%s)
+                     ON CONFLICT(rule_name) DO UPDATE SET enabled=EXCLUDED.enabled,
+                       threshold_paise=EXCLUDED.threshold_paise, action=EXCLUDED.action""",
+                  (payload.rule_name,payload.enabled,payload.threshold_paise,payload.action))
+        c.commit()
+    return {"rule_name":payload.rule_name,"enabled":payload.enabled,
+            "threshold_paise":payload.threshold_paise,"action":payload.action}
+
+
+@app.get("/admin/risk-rules")
+def list_risk_rules():
+    with pool.connection() as c:
+        rows=c.execute("SELECT rule_name,enabled,threshold_paise,action FROM risk_rules ORDER BY rule_name").fetchall()
+        return {"items":[{"rule_name":r[0],"enabled":r[1],"threshold_paise":r[2],"action":r[3]} for r in rows]}
+
+
+@app.post("/admin/transfers/{transfer_id}/reverse")
+def reverse_transfer(transfer_id: int):
+    """Post an immutable compensating transfer; the original ledger is never edited."""
+    with pool.connection() as c:
+        with c.transaction():
+            original=c.execute("""SELECT transfer_type,status,amount_paise,source_account_id,
+                                  destination_account_id FROM transfers WHERE id=%s FOR UPDATE""",
+                               (transfer_id,)).fetchone()
+            if not original:
+                raise HTTPException(404,detail={"code":"TRANSFER_NOT_FOUND","message":"Transfer not found"})
+            if original[1] != "completed" or original[0] == "reversal":
+                raise HTTPException(409,detail={"code":"TRANSFER_NOT_REVERSIBLE","message":"Only completed non-reversal transfers can be reversed"})
+            existing=c.execute("SELECT id FROM transfers WHERE reversal_of_transfer_id=%s",(transfer_id,)).fetchone()
+            if existing:
+                raise HTTPException(409,detail={"code":"ALREADY_REVERSED","message":"Transfer already has a reversal"})
+            amount, source_id, dest_id = original[2], original[4], original[3]
+            from .money import lock_accounts
+            locked=lock_accounts(c,[source_id,dest_id])
+            if locked[source_id]["type"]=="wallet" and locked[source_id]["balance"] < amount:
+                raise HTTPException(422,detail={"code":"INSUFFICIENT_FUNDS","message":"Destination wallet no longer has enough funds to reverse"})
+            reversal_id=c.execute("""INSERT INTO transfers(transfer_type,status,amount_paise,
+                 source_account_id,destination_account_id,note,reversal_of_transfer_id)
+                 VALUES ('reversal','completed',%s,%s,%s,%s,%s) RETURNING id""",
+                 (amount,source_id,dest_id,f"Reversal of transfer {transfer_id}",transfer_id)).fetchone()[0]
+            c.execute("""INSERT INTO ledger_entries(transfer_id,account_id,direction,amount_paise)
+                         VALUES (%s,%s,'debit',%s),(%s,%s,'credit',%s)""",
+                      (reversal_id,source_id,amount,reversal_id,dest_id,amount))
+            c.execute("UPDATE accounts SET balance_paise=balance_paise-%s WHERE id=%s",(amount,source_id))
+            c.execute("UPDATE accounts SET balance_paise=balance_paise+%s WHERE id=%s",(amount,dest_id))
+            c.execute("UPDATE transfers SET status='reversed' WHERE id=%s",(transfer_id,))
+            c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,'completed','reversed','admin')",(transfer_id,))
+            c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,NULL,'completed','admin')",(reversal_id,))
+        return {"transfer_id":transfer_id,"reversal_transfer_id":reversal_id,"status":"reversed"}

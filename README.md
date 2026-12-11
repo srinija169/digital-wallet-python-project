@@ -1,60 +1,56 @@
 # Digital Wallet Backend (Python)
 
-A FastAPI + PostgreSQL implementation scaffold for the supplied Digital Wallet project brief.
-It uses integer paise (`BIGINT`), double-entry ledger entries, explicit SQL for transfers,
-row-level locks, idempotency keys, fraud rules, reconciliation, and statement Q&A.
+A Python/FastAPI + PostgreSQL digital wallet backend demonstrating double-entry accounting, transactional balance updates, idempotent money movement, fraud holds, compensating reversals, reconciliation and statement Q&A.
 
 ## Stack
 - Python 3.12+
 - FastAPI + Pydantic
 - PostgreSQL 15+
-- psycopg 3 (explicit SQL; no ORM)
+- psycopg 3
 - pytest
 
-## Run
+## Run locally
 ```bash
 cp .env.example .env
 docker compose up --build
 ```
-API: http://localhost:8000  
-OpenAPI: http://localhost:8000/docs
+API: http://localhost:8000 · OpenAPI: http://localhost:8000/docs
 
-The first user is created through `POST /users`; wallet creation follows with
-`POST /users/{user_id}/wallets`. For local development, create system accounts with
-`POST /admin/system-accounts`.
+If Docker is unavailable, install PostgreSQL 15+ locally, set `DATABASE_URL`, then run:
+```bash
+python -m pip install -r requirements.txt
+python -m app.migrate
+uvicorn app.main:app --reload
+```
 
-## Important implementation notes
-- All API amounts are integer paise. ₹1 = 100 paise.
-- Every completed money movement creates a transfer and balanced debit/credit entries.
-- User wallet balances are stored and updated transactionally. System accounts may be negative.
-- Transfers lock account rows in ascending `account_id` order.
-- The transfer service uses PostgreSQL `READ COMMITTED` plus `SELECT ... FOR UPDATE`.
-- Idempotency is unique per user and request body hashes are checked on replay.
-- Ledger rows are protected from UPDATE/DELETE by a database trigger.
-- The nightly reconciliation worker reports mismatches; it does not repair them.
-- The LLM interface is deliberately a deterministic mock by default. The LLM never writes SQL.
-- Fraud rules are deterministic and run before money is moved. `HOLD` rules create a held
-  transfer with no ledger movement; an admin can release it.
-- This is an educational project baseline, not a production-ready regulated payments system.
-  Before real-money use, add authentication/authorization, KYC provider integration, secrets
-  management, rate limits, monitoring, disaster recovery, formal security review, and legal review.
+## Implemented
+- User and wallet creation, balance and paginated statement reads.
+- Top-ups, withdrawals and peer transfers using integer paise.
+- Double-entry ledger: each completed transfer posts equal debit and credit entries.
+- PostgreSQL row locks acquired in ascending account ID order; balance check and ledger/balance/idempotency writes share one transaction.
+- Idempotency key replay and rejection when a key is reused with a different request body.
+- Configurable deterministic fraud rules with FLAG, HOLD or REJECT actions; held transfers can be released by an admin.
+- Compensating reversal transfers. Original ledger rows remain immutable; reversal is represented by a new transfer and new entries.
+- Reconciliation checks for unbalanced transfers, balance mismatches, wallet overdrafts and completed transfers without ledger entries.
+- Deterministic statement intent parsing for largest, count, sent and received questions with common date ranges and explicit ISO dates.
+- Seed script for 1,000 users, 2,000 wallets and 100,000 balanced demo top-ups.
+- GitHub Actions workflow for the unit test suite.
+
+## Tests and demo
+```bash
+pytest -q
+python -m scripts.seed_demo  # fresh demo database only
+```
+See [docs/demo.md](docs/demo.md) for an end-to-end walkthrough and [docs/api.md](docs/api.md) for endpoints.
+
+## Important limitations (read before evaluation)
+- This is an educational demonstration, not a production payment system.
+- There is no authentication/authorization layer. The `user_id` parameter is not proof of identity; keep the service local/private.
+- The statement parser is deterministic; no external LLM provider is configured.
+- Fee-revenue accounts exist in the schema, but automated fee calculation/collection is not implemented.
+- The unit suite does not prove the requested PostgreSQL concurrency acceptance run (100 concurrent transfers repeated 20 times), parallel idempotency behavior, prompt-injection testing, or corruption-recovery experiment. Those require a real PostgreSQL test environment.
+- The seed script is for a fresh empty demo database only.
+- Before real-money use, add authentication, KYC, secrets management, rate limits, monitoring, disaster recovery and independent security/legal review.
 
 ## API overview
-- `POST /users`
-- `POST /users/{user_id}/wallets`
-- `GET /users/{user_id}/wallets/{wallet_id}/balance`
-- `GET /users/{user_id}/wallets/{wallet_id}/statement`
-- `POST /wallets/{wallet_id}/topups`
-- `POST /wallets/{wallet_id}/withdrawals`
-- `POST /wallets/{wallet_id}/transfers`
-- `POST /users/{user_id}/statement/ask`
-- `POST /admin/system-accounts`
-- `POST /admin/transfers/{transfer_id}/release`
-- `POST /admin/reconciliation/run`
-
-Every POST requires `Idempotency-Key` except the admin/manual utility endpoints noted in the API docs.
-All amounts are integer paise.
-
-## Project milestones
-See `docs/schema.md`, `docs/isolation.md`, and `docs/design-decisions.md`.
-Run tests with `pytest`. Integration tests require PostgreSQL and `TEST_DATABASE_URL`.
+See [docs/api.md](docs/api.md). All amounts are integer paise; ₹1 = 100 paise.

@@ -1,13 +1,25 @@
 # API notes
 
-Amounts are integer paise. Supply `Idempotency-Key: <UUID>` on money POST requests.
-For simplicity this educational API passes `user_id` as a query parameter on money endpoints;
-replace this with authenticated principal identity before production use.
+All monetary values are integer paise (₹1 = 100 paise). Money movement requests require an `Idempotency-Key` header and a `user_id` query parameter.
 
-Example:
-```bash
-curl -X POST http://localhost:8000/users -H 'Content-Type: application/json' \\
-  -d '{"name":"Asha","email":"asha@example.com","phone":"9000000001"}'
-```
-Create system cash-in/cash-out accounts via `/admin/system-accounts`, then create wallets.
-`POST /wallets/{wallet_id}/topups?user_id=1` accepts `{"amount_paise":50000}`.
+## User and wallet
+- `POST /users`
+- `POST /users/{user_id}/wallets`
+- `GET /users/{user_id}/wallets/{wallet_id}/balance`
+- `GET /users/{user_id}/wallets/{wallet_id}/statement`
+
+## Money movement
+- `POST /wallets/{wallet_id}/topups?user_id={id}`
+- `POST /wallets/{wallet_id}/withdrawals?user_id={id}`
+- `POST /wallets/{wallet_id}/transfers?user_id={id}`
+
+## Administration
+- `POST /admin/system-accounts`
+- `GET /admin/risk-rules`
+- `POST /admin/risk-rules`
+- `POST /admin/transfers/{id}/release`
+- `POST /admin/transfers/{id}/reverse`
+- `POST /admin/reconciliation/run`
+
+## Statement Q&A
+- `POST /users/{user_id}/statement/ask` supports largest, count, sent and received intent with current-month, today, yesterday, last-month or explicit ISO date ranges. It uses a deterministic parser, not a hosted LLM.

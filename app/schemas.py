@@ -23,3 +23,9 @@ class SystemAccountCreate(BaseModel):
 
 class StatementQuestion(BaseModel):
     question: str
+
+class RiskRuleCreate(BaseModel):
+    rule_name: str = Field(min_length=3, max_length=80)
+    enabled: bool = True
+    threshold_paise: int = Field(ge=0)
+    action: Literal["FLAG", "HOLD", "REJECT"]
