@@ -90,7 +90,7 @@ def _money_endpoint(user_id, wallet_id, payload, key, transfer_type, other_id, i
             source, dest = (other_id,wallet_id) if is_topup else (wallet_id,other_id)
             result = post_transfer(c,transfer_type,payload.amount_paise,source,dest,payload.note,
                                    getattr(payload,"counterparty_name",None))
-            response_code = 202 if result.get("status") == "held" else 201
+            response_code = 202 if result.get("status") == "held" else (422 if result.get("status") == "rejected" else 201)
             save_idempotent_response(c,idem_id,response_code,result)
         return JSONResponse(status_code=response_code,content=result)
 
