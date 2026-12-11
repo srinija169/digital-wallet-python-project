@@ -45,7 +45,7 @@ def lock_accounts(conn, ids):
 def fraud_decision(conn, amount: int):
     rules = conn.execute("SELECT rule_name,threshold_paise,action FROM risk_rules WHERE enabled=true").fetchall()
     for name, threshold, action in rules:
-        if name == "large_transfer" and amount >= threshold:
+        if amount >= threshold:
             return name, action
     return None, None
 
