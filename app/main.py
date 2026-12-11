@@ -232,28 +232,60 @@ def reverse_transfer(transfer_id: int):
 # Canonical routes required by the assignment. Existing wallet-scoped routes remain
 # available as backwards-compatible aliases.
 @app.get("/wallets/{wallet_id}/balance")
-def canonical_balance(wallet_id: int, user_id: int = Query(...)):
-    return balance(user_id, wallet_id)
+def canonical_balance(wallet_id: int, user_id: int | None = Query(None)):
+    if user_id is not None:
+        return balance(user_id, wallet_id)
+    with pool.connection() as conn:
+        row = conn.execute("SELECT balance_paise,currency FROM accounts WHERE id=%s AND account_type='wallet'",
+                           (wallet_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        return {"wallet_id":wallet_id,"balance_paise":row[0],"currency":row[1]}
 
 
 @app.get("/wallets/{wallet_id}/statement")
-def canonical_statement(wallet_id: int, user_id: int = Query(...),
+def canonical_statement(wallet_id: int, user_id: int | None = Query(None),
                         limit: int = Query(50, ge=1, le=200),
                         offset: int = Query(0, ge=0)):
+    if user_id is None:
+        with pool.connection() as conn:
+            owner = conn.execute("SELECT user_id FROM accounts WHERE id=%s AND account_type='wallet'",
+                                 (wallet_id,)).fetchone()
+        if not owner:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        user_id = owner[0]
     return statement(user_id, wallet_id, limit, offset)
 
 
 @app.post("/transfers/topup", status_code=201)
-def canonical_topup(payload: MoneyRequest, wallet_id: int = Query(...),
-                    user_id: int = Query(...),
+def canonical_topup(payload: MoneyRequest, wallet_id: int | None = Query(None),
+                    user_id: int | None = Query(None),
                     idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    wallet_id = wallet_id or payload.wallet_id
+    if wallet_id is None:
+        raise HTTPException(422, detail={"code":"WALLET_REQUIRED","message":"wallet_id is required in the request body or query"})
+    if user_id is None:
+        with pool.connection() as conn:
+            owner = conn.execute("SELECT user_id FROM accounts WHERE id=%s AND account_type='wallet'", (wallet_id,)).fetchone()
+        if not owner:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        user_id = owner[0]
     return topup(wallet_id, payload, user_id, idempotency_key)
 
 
 @app.post("/transfers/withdraw", status_code=201)
-def canonical_withdraw(payload: MoneyRequest, wallet_id: int = Query(...),
-                       user_id: int = Query(...),
+def canonical_withdraw(payload: MoneyRequest, wallet_id: int | None = Query(None),
+                       user_id: int | None = Query(None),
                        idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    wallet_id = wallet_id or payload.wallet_id
+    if wallet_id is None:
+        raise HTTPException(422, detail={"code":"WALLET_REQUIRED","message":"wallet_id is required in the request body or query"})
+    if user_id is None:
+        with pool.connection() as conn:
+            owner = conn.execute("SELECT user_id FROM accounts WHERE id=%s AND account_type='wallet'", (wallet_id,)).fetchone()
+        if not owner:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        user_id = owner[0]
     return withdraw(wallet_id, payload, user_id, idempotency_key)
 
 
