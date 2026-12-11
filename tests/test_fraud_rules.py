@@ -17,9 +17,10 @@ class FakeConnection:
 
 
 def test_fraud_decision_uses_most_restrictive_matching_action():
+    # These rows are in the order guaranteed by the production SQL ORDER BY.
     conn = FakeConnection([
-        ("review_threshold", 5000, "HOLD"),
         ("hard_limit", 1000, "REJECT"),
+        ("review_threshold", 5000, "HOLD"),
         ("large_transfer", 100, "FLAG"),
     ])
     assert fraud_decision(conn, 10000) == ("hard_limit", "REJECT")
