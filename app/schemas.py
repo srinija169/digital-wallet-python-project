@@ -14,6 +14,7 @@ class MoneyRequest(BaseModel):
     note: str | None = None
 
 class PeerTransferRequest(MoneyRequest):
+    source_wallet_id: int | None = None
     destination_wallet_id: int
     counterparty_name: str | None = None
 
@@ -29,3 +30,8 @@ class RiskRuleCreate(BaseModel):
     enabled: bool = True
     threshold_paise: int = Field(ge=0)
     action: Literal["FLAG", "HOLD", "REJECT"]
+
+
+class RiskDecision(BaseModel):
+    decision: Literal["release", "approve", "reject"]
+    reason: str | None = Field(default=None, max_length=500)
