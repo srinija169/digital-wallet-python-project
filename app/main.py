@@ -292,11 +292,18 @@ def canonical_withdraw(payload: MoneyRequest, wallet_id: int | None = Query(None
 
 @app.post("/transfers", status_code=201)
 def canonical_peer_transfer(payload: PeerTransferRequest,
-                            user_id: int = Query(...),
+                            user_id: int | None = Query(None),
                             idempotency_key: str = Header(..., alias="Idempotency-Key")):
     if payload.source_wallet_id is None:
         raise HTTPException(422, detail={"code":"SOURCE_WALLET_REQUIRED",
                                          "message":"source_wallet_id is required"})
+    if user_id is None:
+        with pool.connection() as conn:
+            owner = conn.execute("SELECT user_id FROM accounts WHERE id=%s AND account_type='wallet'",
+                                 (payload.source_wallet_id,)).fetchone()
+        if not owner:
+            raise HTTPException(404, detail={"code":"WALLET_NOT_FOUND","message":"Source wallet not found"})
+        user_id = owner[0]
     response = _money_endpoint(user_id, payload.source_wallet_id, payload,
                                idempotency_key, "peer",
                                payload.destination_wallet_id, False)
