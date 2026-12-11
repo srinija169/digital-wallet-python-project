@@ -11,6 +11,7 @@ class WalletCreate(BaseModel):
 
 class MoneyRequest(BaseModel):
     amount_paise: int = Field(gt=0)
+    wallet_id: int | None = None
     note: str | None = None
 
 class PeerTransferRequest(MoneyRequest):
