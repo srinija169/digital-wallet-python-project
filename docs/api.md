@@ -11,7 +11,7 @@ All amounts are integer paise (₹1 = 100 paise). Money movement requests requir
 
 ## Money movement
 - `POST /transfers/topup` — 201; body includes `wallet_id` and `amount_paise` (optional query parameters are also accepted)
-- `POST /transfers?user_id={id}` — 201 completed, 202 held. JSON body includes `source_wallet_id`, `destination_wallet_id`, `amount_paise`, and optional `note`.
+- `POST /transfers` — 201 completed, 202 held; owner is resolved from the source wallet (optional `user_id` query supported). JSON body includes `source_wallet_id`, `destination_wallet_id`, `amount_paise`, and optional `note`.
 - `POST /transfers/withdraw` — 201; body includes `wallet_id` and `amount_paise` (optional query parameters are also accepted)
 - `GET /transfers/{transfer_id}` — 200 with transfer, ledger entries and status history
 - `POST /transfers/{transfer_id}/reverse` — 201; creates a compensating reversal transfer
