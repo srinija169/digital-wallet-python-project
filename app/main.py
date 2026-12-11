@@ -2,7 +2,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from .db import pool
-from .schemas import UserCreate, WalletCreate, MoneyRequest, PeerTransferRequest, SystemAccountCreate, StatementQuestion, RiskRuleCreate
+from .schemas import UserCreate, WalletCreate, MoneyRequest, PeerTransferRequest, SystemAccountCreate, StatementQuestion, RiskRuleCreate, RiskDecision
 from .money import require_idempotency, save_idempotent_response, post_transfer
 from .reconciliation import run_reconciliation
 from .llm import StatementParser
@@ -15,7 +15,7 @@ def http_error_handler(request, exc):
     detail = exc.detail if isinstance(exc.detail, dict) else {"code":"REQUEST_ERROR","message":str(exc.detail)}
     return JSONResponse(status_code=exc.status_code, content={**detail,"request_id":getattr(request.state,"request_id","local")})
 
-@app.post("/users")
+@app.post("/users", status_code=201)
 def create_user(payload: UserCreate):
     with pool.connection() as c:
         row = c.execute("INSERT INTO users(name,email,phone) VALUES (%s,%s,%s) RETURNING id,name,email,phone,kyc_status",
@@ -23,7 +23,7 @@ def create_user(payload: UserCreate):
         c.commit()
         return dict(zip(["id","name","email","phone","kyc_status"],row))
 
-@app.post("/users/{user_id}/wallets")
+@app.post("/users/{user_id}/wallets", status_code=201)
 def create_wallet(user_id: int, payload: WalletCreate):
     with pool.connection() as c:
         if not c.execute("SELECT 1 FROM users WHERE id=%s", (user_id,)).fetchone():
@@ -159,7 +159,7 @@ def release_transfer(transfer_id: int):
             c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,'held','completed','admin')",(transfer_id,))
         return {"transfer_id":transfer_id,"status":"completed"}
 
-@app.post("/admin/reconciliation/run")
+@app.post("/admin/reconciliation/run", status_code=202)
 def reconcile():
     try:
         with pool.connection() as c:
@@ -193,6 +193,7 @@ def list_risk_rules():
 
 
 @app.post("/admin/transfers/{transfer_id}/reverse")
+@app.post("/transfers/{transfer_id}/reverse", status_code=201)
 def reverse_transfer(transfer_id: int):
     """Post an immutable compensating transfer; the original ledger is never edited."""
     with pool.connection() as c:
@@ -225,3 +226,150 @@ def reverse_transfer(transfer_id: int):
             c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,'completed','reversed','admin')",(transfer_id,))
             c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,NULL,'completed','admin')",(reversal_id,))
         return {"transfer_id":transfer_id,"reversal_transfer_id":reversal_id,"status":"reversed"}
+
+
+# Canonical routes required by the assignment. Existing wallet-scoped routes remain
+# available as backwards-compatible aliases.
+@app.get("/wallets/{wallet_id}/balance")
+def canonical_balance(wallet_id: int, user_id: int = Query(...)):
+    return balance(user_id, wallet_id)
+
+
+@app.get("/wallets/{wallet_id}/statement")
+def canonical_statement(wallet_id: int, user_id: int = Query(...),
+                        limit: int = Query(50, ge=1, le=200),
+                        offset: int = Query(0, ge=0)):
+    return statement(user_id, wallet_id, limit, offset)
+
+
+@app.post("/transfers/topup", status_code=201)
+def canonical_topup(payload: MoneyRequest, wallet_id: int = Query(...),
+                    user_id: int = Query(...),
+                    idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    return topup(wallet_id, payload, user_id, idempotency_key)
+
+
+@app.post("/transfers/withdraw", status_code=201)
+def canonical_withdraw(payload: MoneyRequest, wallet_id: int = Query(...),
+                       user_id: int = Query(...),
+                       idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    return withdraw(wallet_id, payload, user_id, idempotency_key)
+
+
+@app.post("/transfers", status_code=201)
+def canonical_peer_transfer(payload: PeerTransferRequest,
+                            user_id: int = Query(...),
+                            idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    if payload.source_wallet_id is None:
+        raise HTTPException(422, detail={"code":"SOURCE_WALLET_REQUIRED",
+                                         "message":"source_wallet_id is required"})
+    response = _money_endpoint(user_id, payload.source_wallet_id, payload,
+                               idempotency_key, "peer",
+                               payload.destination_wallet_id, False)
+    # Held transfers are accepted for manual review; completed transfers are created.
+    if isinstance(response, JSONResponse) and response.status_code == 201:
+        try:
+            if response.body and b'"status":"held"' in response.body:
+                response.status_code = 202
+        except Exception:
+            pass
+    return response
+
+
+@app.get("/transfers/{transfer_id}")
+def get_transfer(transfer_id: int):
+    with pool.connection() as c:
+        t = c.execute("""SELECT id,transfer_type,status,amount_paise,currency,
+                    source_account_id,destination_account_id,counterparty_name,note,
+                    reversal_of_transfer_id,created_at
+                    FROM transfers WHERE id=%s""", (transfer_id,)).fetchone()
+        if not t:
+            raise HTTPException(404, detail={"code":"TRANSFER_NOT_FOUND","message":"Transfer not found"})
+        entries = c.execute("""SELECT id,account_id,direction,amount_paise,created_at
+                    FROM ledger_entries WHERE transfer_id=%s ORDER BY id""", (transfer_id,)).fetchall()
+        audits = c.execute("""SELECT old_status,new_status,changed_by,changed_at
+                    FROM transfer_status_audit WHERE transfer_id=%s ORDER BY id""", (transfer_id,)).fetchall()
+        return {
+            "transfer":{"id":t[0],"type":t[1],"status":t[2],"amount_paise":t[3],
+                "currency":t[4],"source_account_id":t[5],"destination_account_id":t[6],
+                "counterparty_name":t[7],"note":t[8],"reversal_of_transfer_id":t[9],
+                "created_at":t[10].isoformat()},
+            "entries":[{"entry_id":r[0],"account_id":r[1],"direction":r[2],
+                "amount_paise":r[3],"created_at":r[4].isoformat()} for r in entries],
+            "status_history":[{"old_status":r[0],"new_status":r[1],
+                "changed_by":r[2],"changed_at":r[3].isoformat()} for r in audits]
+        }
+
+
+@app.get("/admin/reconciliation/runs/{run_id}")
+def get_reconciliation_run(run_id: int):
+    with pool.connection() as c:
+        run = c.execute("""SELECT id,started_at,ended_at,status,problem_count
+                           FROM reconciliation_runs WHERE id=%s""", (run_id,)).fetchone()
+        if not run:
+            raise HTTPException(404, detail={"code":"RECONCILIATION_RUN_NOT_FOUND",
+                                             "message":"Reconciliation run not found"})
+        problems = c.execute("""SELECT check_name,entity_id,expected_value,actual_value
+                                FROM reconciliation_problems WHERE run_id=%s ORDER BY id""",
+                             (run_id,)).fetchall()
+        return {"run_id":run[0],"started_at":run[1].isoformat(),
+            "ended_at":run[2].isoformat() if run[2] else None,"status":run[3],
+            "problem_count":run[4],"issues":[{"check_name":p[0],"entity_id":p[1],
+            "expected_value":p[2],"actual_value":p[3]} for p in problems]}
+
+
+@app.get("/admin/risk/queue")
+def risk_queue(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    with pool.connection() as c:
+        rows = c.execute("""SELECT t.id,t.status,t.amount_paise,t.source_account_id,
+                    t.destination_account_id,t.created_at,
+                    COALESCE(string_agg(DISTINCT rf.rule_name, ', '), '') AS rules
+                    FROM transfers t LEFT JOIN risk_flags rf ON rf.transfer_id=t.id
+                    WHERE t.status='held' OR rf.id IS NOT NULL
+                    GROUP BY t.id ORDER BY t.created_at DESC,t.id DESC
+                    LIMIT %s OFFSET %s""", (limit,offset)).fetchall()
+        return {"items":[{"transfer_id":r[0],"status":r[1],"amount_paise":r[2],
+            "source_account_id":r[3],"destination_account_id":r[4],
+            "created_at":r[5].isoformat(),"matched_rules":r[6]} for r in rows],
+            "limit":limit,"offset":offset}
+
+
+@app.post("/admin/risk/{transfer_id}/decision")
+def risk_decision(transfer_id: int, payload: RiskDecision):
+    decision = payload.decision
+    if decision == "release":
+        return release_transfer(transfer_id)
+    if decision == "approve":
+        with pool.connection() as c:
+            with c.transaction():
+                row = c.execute("SELECT status FROM transfers WHERE id=%s FOR UPDATE",
+                                (transfer_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, detail={"code":"TRANSFER_NOT_FOUND","message":"Transfer not found"})
+                if row[0] == "held":
+                    # Release outside this transaction using the normal account-locking path.
+                    pass
+                elif row[0] == "completed":
+                    c.execute("""UPDATE risk_flags SET label='likely_ok',
+                                 explanation='Reviewed and approved by admin'
+                                 WHERE transfer_id=%s""", (transfer_id,))
+                    return {"transfer_id":transfer_id,"status":"approved"}
+                else:
+                    raise HTTPException(409, detail={"code":"TRANSFER_NOT_REVIEWABLE",
+                        "message":"Transfer is not held or flagged"})
+        return release_transfer(transfer_id)
+    if decision == "reject":
+        with pool.connection() as c:
+            with c.transaction():
+                row = c.execute("SELECT status FROM transfers WHERE id=%s FOR UPDATE",
+                                (transfer_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, detail={"code":"TRANSFER_NOT_FOUND","message":"Transfer not found"})
+                if row[0] != "held":
+                    raise HTTPException(409, detail={"code":"TRANSFER_NOT_REJECTABLE",
+                        "message":"Only held transfers can be rejected; reverse completed transfers"})
+                c.execute("UPDATE transfers SET status='rejected' WHERE id=%s", (transfer_id,))
+                c.execute("""INSERT INTO transfer_status_audit
+                    (transfer_id,old_status,new_status,changed_by)
+                    VALUES (%s,'held','rejected','admin')""", (transfer_id,))
+                return {"transfer_id":transfer_id,"status":"rejected"}
