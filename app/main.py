@@ -26,6 +26,8 @@ def create_user(payload: UserCreate):
 @app.post("/users/{user_id}/wallets")
 def create_wallet(user_id: int, payload: WalletCreate):
     with pool.connection() as c:
+        if not c.execute("SELECT 1 FROM users WHERE id=%s", (user_id,)).fetchone():
+            raise HTTPException(404, detail={"code":"USER_NOT_FOUND","message":"User not found"})
         row = c.execute("INSERT INTO accounts(user_id,name,account_type) VALUES (%s,%s,'wallet') RETURNING id,balance_paise,currency",
                         (user_id,payload.name)).fetchone()
         c.commit()
