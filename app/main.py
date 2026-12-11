@@ -109,7 +109,10 @@ def peer_transfer(wallet_id: int,payload: PeerTransferRequest,user_id: int=Query
 
 @app.post("/users/{user_id}/statement/ask")
 def ask_statement(user_id: int,payload: StatementQuestion):
-    intent = parser.parse(payload.question)
+    try:
+        intent = parser.parse(payload.question)
+    except ValueError as exc:
+        raise HTTPException(422, detail={"code":"INVALID_STATEMENT_QUESTION","message":str(exc)})
     # Only query accounts owned by caller. The LLM/parser does not construct SQL.
     with pool.connection() as c:
         accounts = [r[0] for r in c.execute("SELECT id FROM accounts WHERE user_id=%s AND account_type='wallet'",(user_id,)).fetchall()]
