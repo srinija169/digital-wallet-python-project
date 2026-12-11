@@ -1,0 +1,147 @@
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
+from psycopg.types.json import Jsonb
+from .db import pool
+from .schemas import UserCreate, WalletCreate, MoneyRequest, PeerTransferRequest, SystemAccountCreate, StatementQuestion
+from .money import require_idempotency, save_idempotent_response, post_transfer
+from .reconciliation import run_reconciliation
+from .llm import StatementParser
+
+app = FastAPI(title="Digital Wallet API", version="1.0.0")
+parser = StatementParser()
+
+@app.exception_handler(HTTPException)
+def http_error_handler(request, exc):
+    detail = exc.detail if isinstance(exc.detail, dict) else {"code":"REQUEST_ERROR","message":str(exc.detail)}
+    return JSONResponse(status_code=exc.status_code, content={**detail,"request_id":getattr(request.state,"request_id","local")})
+
+@app.post("/users")
+def create_user(payload: UserCreate):
+    with pool.connection() as c:
+        row = c.execute("INSERT INTO users(name,email,phone) VALUES (%s,%s,%s) RETURNING id,name,email,phone,kyc_status",
+                        (payload.name,payload.email,payload.phone)).fetchone()
+        c.commit()
+        return dict(zip(["id","name","email","phone","kyc_status"],row))
+
+@app.post("/users/{user_id}/wallets")
+def create_wallet(user_id: int, payload: WalletCreate):
+    with pool.connection() as c:
+        row = c.execute("INSERT INTO accounts(user_id,name,account_type) VALUES (%s,%s,'wallet') RETURNING id,balance_paise,currency",
+                        (user_id,payload.name)).fetchone()
+        c.commit()
+        return {"wallet_id":row[0],"balance_paise":row[1],"currency":row[2]}
+
+@app.post("/admin/system-accounts")
+def create_system_account(payload: SystemAccountCreate):
+    with pool.connection() as c:
+        row = c.execute("INSERT INTO accounts(name,account_type) VALUES (%s,%s) RETURNING id",
+                        (payload.name,payload.account_type)).fetchone()
+        c.commit()
+        return {"account_id":row[0]}
+
+@app.get("/users/{user_id}/wallets/{wallet_id}/balance")
+def balance(user_id: int, wallet_id: int):
+    with pool.connection() as c:
+        row = c.execute("SELECT balance_paise,currency FROM accounts WHERE id=%s AND user_id=%s AND account_type='wallet'",
+                        (wallet_id,user_id)).fetchone()
+        if not row: raise HTTPException(404,detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        return {"wallet_id":wallet_id,"balance_paise":row[0],"currency":row[1]}
+
+@app.get("/users/{user_id}/wallets/{wallet_id}/statement")
+def statement(user_id: int, wallet_id: int, limit: int=Query(50,ge=1,le=200), offset: int=Query(0,ge=0)):
+    with pool.connection() as c:
+        if not c.execute("SELECT 1 FROM accounts WHERE id=%s AND user_id=%s", (wallet_id,user_id)).fetchone():
+            raise HTTPException(404,detail={"code":"WALLET_NOT_FOUND","message":"Wallet not found"})
+        rows = c.execute("""SELECT l.id,l.transfer_id,l.direction,l.amount_paise,l.created_at,t.transfer_type,t.status
+                            FROM ledger_entries l JOIN transfers t ON t.id=l.transfer_id
+                            WHERE l.account_id=%s ORDER BY l.created_at DESC,l.id DESC LIMIT %s OFFSET %s""",
+                         (wallet_id,limit,offset)).fetchall()
+        return {"items":[{"entry_id":r[0],"transfer_id":r[1],"direction":r[2],"amount_paise":r[3],
+                          "created_at":r[4].isoformat(),"transfer_type":r[5],"status":r[6]} for r in rows],
+                "limit":limit,"offset":offset}
+
+def _money_endpoint(user_id, wallet_id, payload, key, transfer_type, other_id, is_topup=False):
+    with pool.connection() as c:
+        with c.transaction():
+            state, idem_id, replay = require_idempotency(c,user_id,key,payload.model_dump())
+            if state == "replay":
+                return JSONResponse(status_code=replay[0],content=replay[1])
+            source, dest = (other_id,wallet_id) if is_topup else (wallet_id,other_id)
+            result = post_transfer(c,transfer_type,payload.amount_paise,source,dest,payload.note,
+                                   getattr(payload,"counterparty_name",None))
+            save_idempotent_response(c,idem_id,201,result)
+        return JSONResponse(status_code=201,content=result)
+
+@app.post("/wallets/{wallet_id}/topups",status_code=201)
+def topup(wallet_id: int,payload: MoneyRequest,user_id: int=Query(...),idempotency_key: str=Header(...,alias="Idempotency-Key")):
+    with pool.connection() as c:
+        sys = c.execute("SELECT id FROM accounts WHERE account_type='cash_in' ORDER BY id LIMIT 1").fetchone()
+    if not sys: raise HTTPException(400,detail={"code":"SYSTEM_ACCOUNT_MISSING","message":"Create cash_in system account first"})
+    return _money_endpoint(user_id,wallet_id,payload,idempotency_key,"topup",sys[0],True)
+
+@app.post("/wallets/{wallet_id}/withdrawals",status_code=201)
+def withdraw(wallet_id: int,payload: MoneyRequest,user_id: int=Query(...),idempotency_key: str=Header(...,alias="Idempotency-Key")):
+    with pool.connection() as c:
+        sys = c.execute("SELECT id FROM accounts WHERE account_type='cash_out' ORDER BY id LIMIT 1").fetchone()
+    if not sys: raise HTTPException(400,detail={"code":"SYSTEM_ACCOUNT_MISSING","message":"Create cash_out system account first"})
+    return _money_endpoint(user_id,wallet_id,payload,idempotency_key,"withdrawal",sys[0],False)
+
+@app.post("/wallets/{wallet_id}/transfers",status_code=201)
+def peer_transfer(wallet_id: int,payload: PeerTransferRequest,user_id: int=Query(...),idempotency_key: str=Header(...,alias="Idempotency-Key")):
+    return _money_endpoint(user_id,wallet_id,payload,idempotency_key,"peer",payload.destination_wallet_id,False)
+
+@app.post("/users/{user_id}/statement/ask")
+def ask_statement(user_id: int,payload: StatementQuestion):
+    intent = parser.parse(payload.question)
+    # Only query accounts owned by caller. The LLM/parser does not construct SQL.
+    with pool.connection() as c:
+        accounts = [r[0] for r in c.execute("SELECT id FROM accounts WHERE user_id=%s AND account_type='wallet'",(user_id,)).fetchall()]
+        if not accounts: return {"answer":0,"transfer_ids":[],"intent":intent}
+        if intent["type"] == "largest":
+            rows = c.execute("""SELECT t.id,t.amount_paise FROM transfers t JOIN ledger_entries l ON l.transfer_id=t.id
+                WHERE l.account_id=ANY(%s) AND l.direction='debit' AND t.created_at::date BETWEEN %s AND %s
+                ORDER BY t.amount_paise DESC LIMIT 1""",(accounts,intent["from"],intent["to"])).fetchall()
+        elif intent["type"] == "count":
+            rows = c.execute("""SELECT t.id,t.amount_paise FROM transfers t JOIN ledger_entries l ON l.transfer_id=t.id
+                WHERE l.account_id=ANY(%s) AND l.direction='debit' AND t.created_at::date BETWEEN %s AND %s""",
+                (accounts,intent["from"],intent["to"])).fetchall()
+        else:
+            direction = "debit" if intent["type"]=="sent" else "credit"
+            rows = c.execute("""SELECT t.id,t.amount_paise FROM transfers t JOIN ledger_entries l ON l.transfer_id=t.id
+                WHERE l.account_id=ANY(%s) AND l.direction=%s AND t.created_at::date BETWEEN %s AND %s""",
+                (accounts,direction,intent["from"],intent["to"])).fetchall()
+        value = len(rows) if intent["type"]=="count" else max((r[1] for r in rows),default=0) if intent["type"]=="largest" else sum(r[1] for r in rows)
+        return {"answer_paise":value,"transfer_ids":[r[0] for r in rows],"intent":intent}
+
+@app.post("/admin/transfers/{transfer_id}/release")
+def release_transfer(transfer_id: int):
+    with pool.connection() as c:
+        with c.transaction():
+            row = c.execute("SELECT status,amount_paise,source_account_id,destination_account_id,transfer_type,note,counterparty_name FROM transfers WHERE id=%s FOR UPDATE",
+                            (transfer_id,)).fetchone()
+            if not row: raise HTTPException(404,detail={"code":"TRANSFER_NOT_FOUND","message":"Transfer not found"})
+            if row[0] != "held": raise HTTPException(409,detail={"code":"NOT_HELD","message":"Transfer is not held"})
+            # Lock/recheck accounts and execute the held transfer now.
+            from .money import lock_accounts
+            lock_accounts(c,[row[2],row[3]])
+            src = c.execute("SELECT balance_paise,account_type FROM accounts WHERE id=%s",(row[2],)).fetchone()
+            if src[1]=="wallet" and src[0] < row[1]:
+                raise HTTPException(422,detail={"code":"INSUFFICIENT_FUNDS","message":"Insufficient balance at release"})
+            c.execute("INSERT INTO ledger_entries(transfer_id,account_id,direction,amount_paise) VALUES (%s,%s,'debit',%s),(%s,%s,'credit',%s)",
+                      (transfer_id,row[2],row[1],transfer_id,row[3],row[1]))
+            c.execute("UPDATE accounts SET balance_paise=balance_paise-%s WHERE id=%s",(row[1],row[2]))
+            c.execute("UPDATE accounts SET balance_paise=balance_paise+%s WHERE id=%s",(row[1],row[3]))
+            c.execute("UPDATE transfers SET status='completed' WHERE id=%s",(transfer_id,))
+            c.execute("INSERT INTO transfer_status_audit(transfer_id,old_status,new_status,changed_by) VALUES (%s,'held','completed','admin')",(transfer_id,))
+        return {"transfer_id":transfer_id,"status":"completed"}
+
+@app.post("/admin/reconciliation/run")
+def reconcile():
+    try:
+        with pool.connection() as c:
+            result = run_reconciliation(c)
+            return result
+    except Exception as e:
+        if "lock_not_available" in str(e):
+            raise HTTPException(409,detail={"code":"JOB_ALREADY_RUNNING","message":"Reconciliation already running"})
+        raise
